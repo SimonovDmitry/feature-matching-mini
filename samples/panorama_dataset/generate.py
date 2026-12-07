@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from samples.panorama_dataset.geometry import PanoramaGeometry  # noqa: E402, F401
 from samples.panorama_dataset.scene import BlenderScene  # noqa: E402, F401
 
@@ -122,7 +122,13 @@ def view_angles(settings):
     yaw, pitch, roll = vector(camera_angles, 3, 'camera angles')
     if not -90 < pitch < 90:
         raise ValueError('camera.pitch_deg must lie between -90 and 90 degrees')
-    return [(yaw + offset, pitch, roll) for offset in offsets]
+
+    yaw_direction = settings.get('yaw_direction', 'right')
+    if yaw_direction == 'right':
+        return [(yaw - offset, pitch, roll) for offset in offsets]
+    if yaw_direction == 'left':
+        return [(yaw + offset, pitch, roll) for offset in offsets]
+    raise ValueError('camera.yaw_direction must be right or left')
 
 
 def compute_geometry(camera, frame_size, angles, minimum_overlap):
@@ -367,6 +373,8 @@ def main(argv=None):
         for variant in selected_variants:
             settings = merge_settings(config['defaults'], variants[variant])
             settings = merge_settings(settings, config.get('scene_overrides', {}).get(scene_id, {}))
+            settings['camera'] = settings['camera'].copy()
+            settings['camera'].setdefault('yaw_direction', 'right')
             settings['materials'] = [
                 resolve_material_image(rule, config_path.parent)
                 for rule in settings.get('materials', [])
