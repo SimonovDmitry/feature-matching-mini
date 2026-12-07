@@ -1,6 +1,6 @@
 import fnmatch
 import logging
-from math import pi
+from math import pi, radians
 
 import bpy
 from mathutils import Matrix, Vector
@@ -111,34 +111,124 @@ class BlenderScene:
         raise ValueError('No free camera position found above the floor; set camera.position_world for this scene')
 
     @staticmethod
-    def _procedural_color(nodes, links, vector, rule):
-        low, high = (*rule['color_low'], 1), (*rule['color_high'], 1)
-        pattern = rule.get('pattern', 'noise')
+    def _pattern_coordinates(nodes, links, vector, rule):
+        if rule.get('pattern_plane', 'xy') == 'xy' or rule.get('mapping') == 'uv':
+            return vector
+        if rule['pattern_plane'] != 'wall':
+            raise ValueError('pattern_plane must be xy or wall')
+
+        geometry = nodes.new('ShaderNodeNewGeometry')
+        tangent = nodes.new('ShaderNodeVectorMath')
+        tangent.operation = 'CROSS_PRODUCT'
+        links.new(geometry.outputs['True Normal'], tangent.inputs[0])
+        tangent.inputs[1].default_value = (0, 0, 1)
+
+        horizontal = nodes.new('ShaderNodeVectorMath')
+        horizontal.operation = 'DOT_PRODUCT'
+        links.new(vector, horizontal.inputs[0])
+        links.new(tangent.outputs['Vector'], horizontal.inputs[1])
+
+        axes = nodes.new('ShaderNodeSeparateXYZ')
+        links.new(vector, axes.inputs[0])
+
+        plane = nodes.new('ShaderNodeCombineXYZ')
+        links.new(horizontal.outputs['Value'], plane.inputs['X'])
+        links.new(axes.outputs['Z'], plane.inputs['Y'])
+        return plane.outputs['Vector']
+
+    @staticmethod
+    def _color_ramp(nodes, links, signal, low, high, stops=(0.0, 1.0)):
+        ramp = nodes.new('ShaderNodeValToRGB')
+        links.new(signal, ramp.inputs['Fac'])
+        for element, position, color in zip(ramp.color_ramp.elements, stops, (low, high)):
+            element.position = position
+            element.color = color
+        return ramp.outputs['Color']
+
+    @staticmethod
+    def _wave(nodes, links, vector, axis, distortion=0.0):
+        wave = nodes.new('ShaderNodeTexWave')
+        wave.bands_direction = axis
+        wave.inputs['Scale'].default_value = 1.0
+        wave.inputs['Distortion'].default_value = distortion
+        links.new(vector, wave.inputs['Vector'])
+        return wave.outputs['Fac']
+
+    @staticmethod
+    def _noise(nodes, links, vector, scale=1.0):
         noise = nodes.new('ShaderNodeTexNoise')
-        noise.inputs['Scale'].default_value = 1.0
+        noise.inputs['Scale'].default_value = scale
+        links.new(vector, noise.inputs['Vector'])
+        return noise
 
-        if pattern == 'noise':
-            ramp = nodes.new('ShaderNodeValToRGB')
-            ramp.color_ramp.elements[0].color = low
-            ramp.color_ramp.elements[1].color = high
-            links.new(vector, noise.inputs['Vector'])
-            links.new(noise.outputs['Fac'], ramp.inputs['Fac'])
-            return ramp.outputs['Color']
+    @classmethod
+    def _cell_motif(cls, nodes, links, vector, pattern, low, high):
+        cells = nodes.new('ShaderNodeTexVoronoi')
+        cells.voronoi_dimensions = '2D'
+        cells.inputs['Scale'].default_value = 1.0
+        cells.inputs['Randomness'].default_value = 0.0
+        stops = (0.16, 0.22)
 
-        if pattern not in {'planks', 'tiles'}:
-            raise ValueError('Procedural material pattern must be noise, planks, or tiles')
+        if pattern == 'rosettes':
+            cells.distance = 'MINKOWSKI'
+            cells.inputs['Exponent'].default_value = 0.55
+            stops = (0.33, 0.39)
+        elif pattern == 'terrazzo':
+            cells.distance = 'CHEBYCHEV'
+            cells.inputs['Randomness'].default_value = 1.0
+            stops = (0.22, 0.26)
+        elif pattern == 'veins':
+            cells.feature = 'DISTANCE_TO_EDGE'
+            cells.inputs['Randomness'].default_value = 0.85
+            stretch = nodes.new('ShaderNodeVectorMath')
+            stretch.operation = 'MULTIPLY'
+            stretch.inputs[1].default_value = (1.0, 0.55, 1.0)
+            links.new(vector, stretch.inputs[0])
+            vector = stretch.outputs['Vector']
+            stops = (0.008, 0.045)
 
+        if pattern in {'terrazzo', 'veins'}:
+            noise = cls._noise(nodes, links, vector, scale=1.7)
+            warp = nodes.new('ShaderNodeVectorMath')
+            warp.operation = 'MULTIPLY_ADD'
+            links.new(noise.outputs['Color'], warp.inputs[0])
+            warp.inputs[1].default_value = (0.85, 0.85, 0.0)
+            links.new(vector, warp.inputs[2])
+            vector = warp.outputs['Vector']
+
+        links.new(vector, cells.inputs['Vector'])
+        if pattern == 'terrazzo':
+            mask = cls._color_ramp(nodes, links, cells.outputs['Distance'], (1, 1, 1, 1), (0, 0, 0, 1), stops)
+
+            chips = nodes.new('ShaderNodeMixRGB')
+            chips.inputs[0].default_value = 0.35
+            chips.inputs[1].default_value = high
+            links.new(cells.outputs['Color'], chips.inputs[2])
+
+            mix = nodes.new('ShaderNodeMixRGB')
+            links.new(mask, mix.inputs[0])
+            mix.inputs[1].default_value = low
+            links.new(chips.outputs['Color'], mix.inputs[2])
+            return mix.outputs['Color']
+
+        return cls._color_ramp(nodes, links, cells.outputs['Distance'], high, low, stops)
+
+    @classmethod
+    def _jointed_color(cls, nodes, links, vector, pattern, rule, low, high):
         pattern_node = nodes.new('ShaderNodeTexBrick')
         is_timber = pattern == 'planks'
+        staggered = pattern in {'planks', 'brick'}
+        default_size = (0.72, 0.14) if is_timber else (0.43, 0.43)
+        width, height = rule.get('cell_size', default_size)
         default_joint_color = (0.075, 0.046, 0.025) if is_timber else (0.28, 0.26, 0.23)
         joint_color = rule.get('joint_color', default_joint_color)
-        pattern_node.offset = 0.52 if is_timber else 0.0
+        pattern_node.offset = rule.get('row_offset', 0.52 if staggered else 0.0)
         pattern_node.offset_frequency = 2
         pattern_inputs = {
             'Scale': 1.0,
-            'Brick Width': 0.72 if is_timber else 0.43,
-            'Row Height': 0.14 if is_timber else 0.43,
-            'Mortar Size': 0.0025 if is_timber else 0.006,
+            'Brick Width': width,
+            'Row Height': height,
+            'Mortar Size': rule.get('joint_width', 0.0025 if is_timber else 0.006),
             'Mortar Smooth': 0.015,
             'Color1': low,
             'Color2': high,
@@ -152,7 +242,7 @@ class BlenderScene:
         grain.operation = 'MULTIPLY'
         grain.inputs[1].default_value = (1.8, 90.0, 3.0) if is_timber else (16.0, 16.0, 16.0)
         links.new(vector, grain.inputs[0])
-        links.new(grain.outputs['Vector'], noise.inputs['Vector'])
+        noise = cls._noise(nodes, links, grain.outputs['Vector'])
 
         mix = nodes.new('ShaderNodeMixRGB')
         mix.blend_type = 'MULTIPLY'
@@ -160,6 +250,60 @@ class BlenderScene:
         links.new(pattern_node.outputs['Color'], mix.inputs[1])
         links.new(noise.outputs['Fac'], mix.inputs[2])
         return mix.outputs['Color']
+
+    @classmethod
+    def _procedural_color(cls, nodes, links, vector, rule):
+        pattern = rule.get('pattern', 'noise')
+        low = (*rule['color_low'], 1)
+        if pattern == 'solid':
+            color = nodes.new('ShaderNodeRGB')
+            color.outputs[0].default_value = low
+            return color.outputs[0]
+
+        high = (*rule['color_high'], 1)
+        vector = cls._pattern_coordinates(nodes, links, vector, rule)
+        angle = rule.get('angle_deg', 45 if pattern == 'diamonds' else 0)
+        if angle:
+            rotate = nodes.new('ShaderNodeVectorRotate')
+            rotate.rotation_type = 'Z_AXIS'
+            rotate.inputs['Angle'].default_value = radians(angle)
+            links.new(vector, rotate.inputs['Vector'])
+            vector = rotate.outputs['Vector']
+
+        if pattern in {'planks', 'tiles', 'diamonds', 'brick'}:
+            return cls._jointed_color(nodes, links, vector, pattern, rule, low, high)
+
+        if pattern in {'dots', 'rosettes', 'terrazzo', 'veins'}:
+            return cls._cell_motif(nodes, links, vector, pattern, low, high)
+
+        if pattern == 'checks':
+            checker = nodes.new('ShaderNodeTexChecker')
+            checker.inputs['Scale'].default_value = 1.0
+            checker.inputs['Color1'].default_value = low
+            checker.inputs['Color2'].default_value = high
+            links.new(vector, checker.inputs['Vector'])
+            return checker.outputs['Color']
+
+        if pattern == 'weave':
+            warp = cls._wave(nodes, links, vector, 'X')
+            weft = cls._wave(nodes, links, vector, 'Y')
+            threads = nodes.new('ShaderNodeMath')
+            threads.operation = 'MULTIPLY'
+            links.new(warp, threads.inputs[0])
+            links.new(weft, threads.inputs[1])
+            return cls._color_ramp(nodes, links, threads.outputs[0], low, high, (0.10, 0.56))
+
+        if pattern in {'waves', 'stripes'}:
+            distortion, stops = (1.3, (0.68, 0.83)) if pattern == 'waves' else (0.0, (0.46, 0.52))
+            bands = cls._wave(nodes, links, vector, 'X', distortion)
+            return cls._color_ramp(nodes, links, bands, low, high, stops)
+
+        if pattern in {'noise', 'speckle'}:
+            grain = cls._noise(nodes, links, vector)
+            stops = (0.55, 0.64) if pattern == 'speckle' else (0.0, 1.0)
+            return cls._color_ramp(nodes, links, grain.outputs['Fac'], low, high, stops)
+
+        raise ValueError(f'Unsupported procedural material pattern: {pattern}')
 
     def override_material(self, bounds, rule):
         patterns = rule['objects']
@@ -211,6 +355,18 @@ class BlenderScene:
         else:
             color = self._procedural_color(nodes, links, scale.outputs['Vector'], rule)
         links.new(color, shader.inputs['Base Color'])
+
+        relief = rule.get('relief', 0.0)
+        if relief:
+            height = color
+            if 'grain_scale' in rule:
+                noise = self._noise(nodes, links, coord.outputs[coordinates], scale=rule['grain_scale'])
+                height = noise.outputs['Fac']
+
+            bump = nodes.new('ShaderNodeBump')
+            bump.inputs['Distance'].default_value = relief
+            links.new(height, bump.inputs['Height'])
+            links.new(bump.outputs['Normal'], shader.inputs['Normal'])
 
         for obj in objects:
             if obj.data.users > 1:
